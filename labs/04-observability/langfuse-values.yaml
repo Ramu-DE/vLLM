@@ -1,0 +1,379 @@
+# =============================================================================
+# Langfuse Self-Hosted Helm Values
+# Module 4 – Observability
+# Namespace: observability
+# =============================================================================
+#
+# Prerequisites:
+#   kubectl create namespace observability
+#   kubectl create secret generic langfuse-secrets -n observability \
+#     --from-literal=nextauth-secret=$(openssl rand -hex 32) \
+#     --from-literal=salt=$(openssl rand -hex 16)
+#
+# Install:
+#   helm repo add langfuse https://langfuse.github.io/langfuse-k8s
+#   helm repo update
+#   helm install langfuse langfuse/langfuse -n observability -f langfuse-values.yaml
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Langfuse application settings
+# ---------------------------------------------------------------------------
+langfuse:
+  # Disable anonymous telemetry reporting to Langfuse Inc.
+  telemetryEnabled: false
+
+  # NextAuth secret – read from pre-created K8s secret
+  nextauth:
+    url: "http://langfuse.observability.svc.cluster.local:3000"
+    secret:
+      valueFrom:
+        secretKeyRef:
+          name: langfuse-secrets
+          key: nextauth-secret
+
+  # Encryption salt – read from pre-created K8s secret
+  salt:
+    valueFrom:
+      secretKeyRef:
+        name: langfuse-secrets
+        key: salt
+
+  # Database connection – points to the PostgreSQL StatefulSet below
+  database:
+    url:
+      valueFrom:
+        secretKeyRef:
+          name: langfuse-db-secret
+          key: database-url
+
+# ---------------------------------------------------------------------------
+# Service configuration
+# ---------------------------------------------------------------------------
+service:
+  type: ClusterIP
+  port: 3000
+  targetPort: 3000
+  annotations: {}
+
+# ---------------------------------------------------------------------------
+# Resource requests and limits
+# ---------------------------------------------------------------------------
+resources:
+  requests:
+    cpu: "500m"
+    memory: "512Mi"
+  limits:
+    cpu: "2"
+    memory: "2Gi"
+
+# ---------------------------------------------------------------------------
+# Replica count
+# ---------------------------------------------------------------------------
+replicaCount: 1
+
+# ---------------------------------------------------------------------------
+# Image settings (use latest stable)
+# ---------------------------------------------------------------------------
+image:
+  repository: ghcr.io/langfuse/langfuse
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+# ---------------------------------------------------------------------------
+# Pod security context
+# ---------------------------------------------------------------------------
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  fsGroup: 1000
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  readOnlyRootFilesystem: false
+
+# ---------------------------------------------------------------------------
+# Health probes
+# ---------------------------------------------------------------------------
+livenessProbe:
+  httpGet:
+    path: /api/public/health
+    port: 3000
+  initialDelaySeconds: 30
+  periodSeconds: 15
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /api/public/health
+    port: 3000
+  initialDelaySeconds: 15
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+# ---------------------------------------------------------------------------
+# Ingress (disabled by default; enable for external access)
+# ---------------------------------------------------------------------------
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: langfuse.example.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+# ---------------------------------------------------------------------------
+# Disable the chart's bundled PostgreSQL (we deploy our own below)
+# ---------------------------------------------------------------------------
+postgresql:
+  enabled: false
+
+# ---------------------------------------------------------------------------
+# Environment extras (non-secret config)
+# ---------------------------------------------------------------------------
+extraEnv:
+  - name: NODE_ENV
+    value: "production"
+  - name: PORT
+    value: "3000"
+  - name: HOSTNAME
+    value: "0.0.0.0"
+  # Disable sign-up for a closed workshop deployment
+  - name: AUTH_DISABLE_SIGNUP
+    value: "false"
+
+# ---------------------------------------------------------------------------
+# Autoscaling (disabled for workshop; enable for production)
+# ---------------------------------------------------------------------------
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 3
+  targetCPUUtilizationPercentage: 70
+
+# ---------------------------------------------------------------------------
+# Pod disruption budget
+# ---------------------------------------------------------------------------
+podDisruptionBudget:
+  enabled: false
+
+# ---------------------------------------------------------------------------
+# Service account
+# ---------------------------------------------------------------------------
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+# =============================================================================
+# Separate PostgreSQL backend for Langfuse
+# Deploy with: kubectl apply -f langfuse-values.yaml  (the --- section below)
+# =============================================================================
+---
+# Secret: database connection URL
+# Create before applying: fill in <PASSWORD> or generate with:
+#   kubectl create secret generic langfuse-db-secret -n observability \
+#     --from-literal=database-url="postgresql://langfuse:langfuse_pass@postgresql.observability.svc.cluster.local:5432/langfuse" \
+#     --from-literal=postgres-password="langfuse_pass"
+apiVersion: v1
+kind: Secret
+metadata:
+  name: langfuse-db-secret
+  namespace: observability
+  labels:
+    app: postgresql
+    component: langfuse-backend
+type: Opaque
+stringData:
+  database-url: "postgresql://langfuse:langfuse_pass@postgresql.observability.svc.cluster.local:5432/langfuse"
+  postgres-password: "langfuse_pass"
+  postgres-user: "langfuse"
+  postgres-db: "langfuse"
+
+---
+# ConfigMap: PostgreSQL init script
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgresql-init
+  namespace: observability
+  labels:
+    app: postgresql
+    component: langfuse-backend
+data:
+  init.sql: |
+    -- Langfuse database initialisation
+    CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+    CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+
+---
+# PersistentVolumeClaim for PostgreSQL data
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgresql-data
+  namespace: observability
+  labels:
+    app: postgresql
+    component: langfuse-backend
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+  # storageClassName: gp3   # Uncomment and set your StorageClass
+
+---
+# StatefulSet: PostgreSQL for Langfuse
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgresql
+  namespace: observability
+  labels:
+    app: postgresql
+    component: langfuse-backend
+spec:
+  serviceName: postgresql
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgresql
+      component: langfuse-backend
+  template:
+    metadata:
+      labels:
+        app: postgresql
+        component: langfuse-backend
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999      # postgres user
+        fsGroup: 999
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: postgresql
+          image: postgres:15-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: postgres
+              containerPort: 5432
+              protocol: TCP
+          env:
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: langfuse-db-secret
+                  key: postgres-db
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: langfuse-db-secret
+                  key: postgres-user
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: langfuse-db-secret
+                  key: postgres-password
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          volumeMounts:
+            - name: postgresql-storage
+              mountPath: /var/lib/postgresql/data
+            - name: init-scripts
+              mountPath: /docker-entrypoint-initdb.d
+          livenessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - langfuse
+                - -d
+                - langfuse
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - langfuse
+                - -d
+                - langfuse
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: postgresql-storage
+          persistentVolumeClaim:
+            claimName: postgresql-data
+        - name: init-scripts
+          configMap:
+            name: postgresql-init
+
+---
+# Service: headless + ClusterIP for PostgreSQL
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgresql
+  namespace: observability
+  labels:
+    app: postgresql
+    component: langfuse-backend
+spec:
+  type: ClusterIP
+  clusterIP: None   # headless for StatefulSet DNS (postgresql.observability.svc.cluster.local)
+  selector:
+    app: postgresql
+    component: langfuse-backend
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+      protocol: TCP
+
+---
+# Service: stable ClusterIP alias used by Langfuse database URL
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgresql-svc
+  namespace: observability
+  labels:
+    app: postgresql
+    component: langfuse-backend
+spec:
+  type: ClusterIP
+  selector:
+    app: postgresql
+    component: langfuse-backend
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+      protocol: TCP

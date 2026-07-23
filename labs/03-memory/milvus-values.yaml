@@ -1,0 +1,204 @@
+# Milvus Helm Values for AI Agents Workshop
+# Configures Milvus in standalone mode for development/workshop use
+
+cluster:
+  enabled: false
+
+standalone:
+  enabled: true
+  
+# Persistence configuration
+persistence:
+  persistentVolume:
+    enabled: true
+    size: 50Gi
+    storageClass: gp3
+    accessMode: ReadWriteOnce
+
+# Etcd configuration
+etcd:
+  enabled: true
+  persistence:
+    enabled: true
+    size: 10Gi
+    storageClass: gp3
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+# MinIO configuration
+minio:
+  enabled: true
+  persistence:
+    enabled: true
+    size: 30Gi
+    storageClass: gp3
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+  mode: standalone
+  rootUser: minioadmin
+  rootPassword: minioadmin123
+
+# Milvus standalone configuration
+milvus:
+  image:
+    repository: milvusdb/milvus
+    tag: v2.3.4
+    pullPolicy: IfNotPresent
+  
+  # Resource configuration
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: 2
+      memory: 4Gi
+  
+  # Service configuration
+  service:
+    type: ClusterIP
+    port: 19530
+    portName: milvus
+    annotations: {}
+    labels: {}
+  
+  # Configuration
+  config:
+    milvus.yaml: |
+      etcd:
+        endpoints:
+          - etcd:2379
+      minio:
+        address: minio
+        port: 9000
+        accessKeyID: minioadmin
+        secretAccessKey: minioadmin123
+        useSSL: false
+        bucketName: milvus-bucket
+      common:
+        defaultPartitionName: _default
+        defaultIndexName: _default_idx
+      log:
+        level: info
+        file:
+          rootPath: /var/lib/milvus/logs
+      grpc:
+        serverMaxRecvSize: 268435456
+        serverMaxSendSize: 268435456
+      queryCoord:
+        autoHandoff: true
+      queryNode:
+        cacheSize: 1073741824
+      indexCoord:
+        enableActiveStandby: false
+      indexNode:
+        enableDisk: true
+        maxDiskUsagePercentage: 95
+      dataCoord:
+        enableCompaction: true
+        enableGarbageCollection: true
+      dataNode:
+        dataSync:
+          flushManager:
+            flushCheckInterval: 1
+      rootCoord:
+        enableActiveStandby: false
+      proxy:
+        port: 19530
+        internalPort: 19529
+        http:
+          enabled: true
+          port: 9091
+
+# Pod Security Context
+securityContext:
+  runAsUser: 1001
+  runAsGroup: 1001
+  fsGroup: 1001
+  runAsNonRoot: true
+
+# Container Security Context
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+    - ALL
+  readOnlyRootFilesystem: false
+  runAsNonRoot: true
+  runAsUser: 1001
+
+# Node selector for agents nodegroup
+nodeSelector:
+  nodegroup-type: agents
+
+# Tolerations
+tolerations: []
+
+# Affinity rules
+affinity: {}
+
+# Pod annotations for monitoring
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "9091"
+  prometheus.io/path: "/metrics"
+
+# Labels
+labels:
+  app.kubernetes.io/part-of: ai-agents-workshop
+  app.kubernetes.io/component: memory
+
+# Metrics configuration
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    scrapeTimeout: 10s
+    labels:
+      app.kubernetes.io/part-of: ai-agents-workshop
+
+# Health checks
+livenessProbe:
+  enabled: true
+  initialDelaySeconds: 90
+  periodSeconds: 30
+  timeoutSeconds: 5
+  successThreshold: 1
+  failureThreshold: 5
+
+readinessProbe:
+  enabled: true
+  initialDelaySeconds: 30
+  periodSeconds: 10
+  timeoutSeconds: 3
+  successThreshold: 1
+  failureThreshold: 3
+
+# Update strategy
+updateStrategy:
+  type: Recreate
+
+# Pod disruption budget
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# Additional volumes for temporary storage
+extraVolumes:
+  - name: tmp
+    emptyDir: {}
+
+extraVolumeMounts:
+  - name: tmp
+    mountPath: /tmp

@@ -1,0 +1,98 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: rag-document-ingestor
+  namespace: default
+  labels:
+    app: rag-ingestor
+    module: "06-rag"
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: rag-ingestor
+        module: "06-rag"
+    spec:
+      restartPolicy: OnFailure
+      nodeSelector:
+        nodegroup: agents
+
+      # Init container: sync raw documents from S3
+      initContainers:
+        - name: s3-sync
+          image: amazon/aws-cli:latest
+          command:
+            - sh
+            - -c
+            - |
+              echo "Syncing documents from S3..."
+              aws s3 sync s3://workshop-rag-documents/raw/ /data/raw/
+              echo "Sync complete. Files downloaded:"
+              ls -la /data/raw/
+          volumeMounts:
+            - name: data-volume
+              mountPath: /data/raw
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+
+      # Main container: run the ingestion pipeline
+      containers:
+        - name: rag-ingestor
+          image: workshop/rag-ingestor:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - python
+            - /app/ingest_pipeline.py
+            - --docs-path
+            - /data/raw
+          env:
+            - name: MILVUS_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: milvus-config
+                  key: host
+                  optional: true
+            - name: MILVUS_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: milvus-config
+                  key: port
+                  optional: true
+            - name: EMBEDDING_MODEL
+              value: "all-MiniLM-L6-v2"
+            - name: CHUNK_SIZE
+              value: "512"
+            - name: CHUNK_OVERLAP
+              value: "50"
+            - name: COLLECTION_NAME
+              value: "aws_docs"
+          # Override MILVUS_HOST / MILVUS_PORT via secret if preferred
+          envFrom:
+            - secretRef:
+                name: milvus-credentials
+                optional: true
+          volumeMounts:
+            - name: data-volume
+              mountPath: /data/raw
+              readOnly: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "2Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+
+      volumes:
+        - name: data-volume
+          emptyDir: {}
+
+      # Allow AWS SDK to use IRSA / node IAM role for S3 access
+      serviceAccountName: rag-ingestor-sa

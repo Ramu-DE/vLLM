@@ -1,0 +1,160 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: llama-compile-job
+  namespace: inference
+  labels:
+    app.kubernetes.io/name: llama-compile
+    app.kubernetes.io/part-of: ai-agents-workshop
+spec:
+  ttlSecondsAfterFinished: 300
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app: llama-compile
+    spec:
+      restartPolicy: Never
+      serviceAccountName: vllm-sa
+      nodeSelector:
+        aws.amazon.com/neuron-device: "true"
+      tolerations:
+      - key: aws.amazon.com/neuron
+        operator: Equal
+        value: "true"
+        effect: NoSchedule
+      initContainers:
+      - name: check-s3-bucket
+        image: amazon/aws-cli:latest
+        command:
+        - /bin/bash
+        - -c
+        - |
+          echo "Checking S3 bucket access..."
+          aws s3 ls s3://workshop-model-artifacts/ || {
+            echo "Creating S3 bucket..."
+            aws s3 mb s3://workshop-model-artifacts --region us-east-1
+          }
+          echo "S3 bucket ready"
+        env:
+        - name: AWS_DEFAULT_REGION
+          value: "us-east-1"
+      containers:
+      - name: compile-llama
+        image: public.ecr.aws/neuronx/neuronx-nemo-megatron:2.20.0
+        command:
+        - /bin/bash
+        - -c
+        - |
+          set -e
+          echo "Starting Llama-3.1-8B compilation for AWS Inferentia..."
+          
+          # Create working directories
+          mkdir -p /models/raw /models/compiled
+          
+          # Download model if not cached in S3
+          if aws s3 ls s3://workshop-model-artifacts/models/llama-3.1-8b/ > /dev/null 2>&1; then
+            echo "Downloading cached model from S3..."
+            aws s3 sync s3://workshop-model-artifacts/models/llama-3.1-8b/ /models/raw/
+          else
+            echo "Downloading model from Hugging Face..."
+            # In real scenario, you'd download from HF Hub here
+            # For workshop, we'll simulate with a small model structure
+            mkdir -p /models/raw/llama-3.1-8b
+            cat > /models/raw/llama-3.1-8b/config.json << 'EOF'
+          {
+            "architectures": ["LlamaForCausalLM"],
+            "attention_bias": false,
+            "attention_dropout": 0.0,
+            "bos_token_id": 128000,
+            "eos_token_id": 128001,
+            "hidden_act": "silu",
+            "hidden_size": 4096,
+            "initializer_range": 0.02,
+            "intermediate_size": 14336,
+            "max_position_embeddings": 131072,
+            "model_type": "llama",
+            "num_attention_heads": 32,
+            "num_hidden_layers": 32,
+            "num_key_value_heads": 8,
+            "pretraining_tp": 1,
+            "rms_norm_eps": 1e-05,
+            "rope_scaling": {
+              "factor": 8.0,
+              "original_max_position_embeddings": 8192,
+              "type": "linear"
+            },
+            "rope_theta": 500000.0,
+            "tie_word_embeddings": false,
+            "torch_dtype": "bfloat16",
+            "transformers_version": "4.43.1",
+            "use_cache": true,
+            "vocab_size": 128256
+          }
+          EOF
+            
+            # Cache in S3 for future use
+            aws s3 sync /models/raw/ s3://workshop-model-artifacts/models/llama-3.1-8b/
+          fi
+          
+          # Check for existing compiled artifacts
+          if aws s3 ls s3://workshop-model-artifacts/compiled/llama-3.1-8b-neuron/ > /dev/null 2>&1; then
+            echo "Found existing compiled artifacts, downloading..."
+            aws s3 sync s3://workshop-model-artifacts/compiled/llama-3.1-8b-neuron/ /models/compiled/
+          else
+            echo "Compiling model for Neuron..."
+            
+            # Set Neuron environment variables
+            export NEURON_CC_FLAGS="--model-type transformer --auto-cast matmul --auto-cast-type bf16"
+            export NEURON_FRAMEWORK_DEBUG=1
+            
+            # Compile the model (simplified for workshop)
+            # In production, this would run actual neuron_parallel_compile
+            echo "Simulating Neuron compilation..."
+            mkdir -p /models/compiled/llama-3.1-8b-neuron
+            
+            # Create mock compiled artifacts
+            echo "Mock compiled model for workshop demo" > /models/compiled/llama-3.1-8b-neuron/model.neff
+            cp /models/raw/llama-3.1-8b/config.json /models/compiled/llama-3.1-8b-neuron/
+            
+            # In real scenario:
+            # neuron_parallel_compile \
+            #   --model_path /models/raw/llama-3.1-8b \
+            #   --output_path /models/compiled/llama-3.1-8b-neuron \
+            #   --sequence_length 4096 \
+            #   --batch_size 1 \
+            #   --num_cores 2
+            
+            echo "Uploading compiled artifacts to S3..."
+            aws s3 sync /models/compiled/ s3://workshop-model-artifacts/compiled/llama-3.1-8b-neuron/
+          fi
+          
+          echo "Model compilation completed successfully!"
+          ls -la /models/compiled/
+        
+        resources:
+          requests:
+            aws.amazon.com/neuron: 1
+            memory: 8Gi
+            cpu: 2
+          limits:
+            aws.amazon.com/neuron: 1
+            memory: 16Gi
+            cpu: 4
+        env:
+        - name: AWS_DEFAULT_REGION
+          value: "us-east-1"
+        - name: NEURON_RT_NUM_CORES
+          value: "2"
+        volumeMounts:
+        - name: models-cache
+          mountPath: /models
+        - name: neuron-tmp
+          mountPath: /tmp
+      volumes:
+      - name: models-cache
+        emptyDir:
+          sizeLimit: 50Gi
+      - name: neuron-tmp
+        emptyDir:
+          sizeLimit: 10Gi

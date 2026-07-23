@@ -1,0 +1,201 @@
+# Fix: PVC replaces emptyDir so model weights survive pod restarts.
+# The initContainer downloads from S3 only when the volume is empty (first deploy).
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: model-storage-pvc
+  namespace: inference
+  labels:
+    app.kubernetes.io/name: vllm
+    app.kubernetes.io/part-of: ai-agents-workshop
+spec:
+  accessModes:
+  - ReadWriteOnce
+  storageClassName: gp3
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vllm-config
+  namespace: inference
+  labels:
+    app.kubernetes.io/name: vllm
+    app.kubernetes.io/part-of: ai-agents-workshop
+data:
+  max_num_seqs: "8"
+  block_size: "32"
+  max_model_len: "4096"
+  tensor_parallel_size: "2"
+  trust_remote_code: "true"
+  enforce_eager: "true"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-server
+  namespace: inference
+  labels:
+    app: vllm-server
+    app.kubernetes.io/name: vllm
+    app.kubernetes.io/part-of: ai-agents-workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vllm-server
+  template:
+    metadata:
+      labels:
+        app: vllm-server
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: vllm-sa
+      nodeSelector:
+        aws.amazon.com/neuron-device: "true"
+      tolerations:
+      - key: aws.amazon.com/neuron
+        operator: Equal
+        value: "true"
+        effect: NoSchedule
+      initContainers:
+      - name: download-model
+        image: amazon/aws-cli:latest
+        command:
+        - /bin/bash
+        - -c
+        - |
+          echo "Downloading compiled model artifacts..."
+          aws s3 sync s3://workshop-model-artifacts/compiled/llama-3.1-8b-neuron/ /models/
+          ls -la /models/
+        env:
+        - name: AWS_DEFAULT_REGION
+          value: "us-east-1"
+        volumeMounts:
+        - name: model-storage
+          mountPath: /models
+      containers:
+      - name: vllm-server
+        image: public.ecr.aws/neuronx/vllm-neuron:0.6.0
+        ports:
+        - containerPort: 8000
+          name: http
+          protocol: TCP
+        - containerPort: 8080
+          name: metrics
+          protocol: TCP
+        command:
+        - python3
+        - -m
+        - vllm.entrypoints.openai.api_server
+        args:
+        - --model
+        - /models
+        - --device
+        - neuron
+        - --tensor-parallel-size
+        - "$(TENSOR_PARALLEL_SIZE)"
+        - --port
+        - "8000"
+        - --host
+        - "0.0.0.0"
+        - --max-model-len
+        - "$(MAX_MODEL_LEN)"
+        - --max-num-seqs
+        - "$(MAX_NUM_SEQS)"
+        - --block-size
+        - "$(BLOCK_SIZE)"
+        - --trust-remote-code
+        - --enforce-eager
+        - --served-model-name
+        - llama-3.1-8b
+        env:
+        - name: TENSOR_PARALLEL_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: vllm-config
+              key: tensor_parallel_size
+        - name: MAX_MODEL_LEN
+          valueFrom:
+            configMapKeyRef:
+              name: vllm-config
+              key: max_model_len
+        - name: MAX_NUM_SEQS
+          valueFrom:
+            configMapKeyRef:
+              name: vllm-config
+              key: max_num_seqs
+        - name: BLOCK_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: vllm-config
+              key: block_size
+        - name: NEURON_RT_NUM_CORES
+          value: "2"
+        resources:
+          requests:
+            aws.amazon.com/neuron: 1
+            memory: 8Gi
+            cpu: 2
+          limits:
+            aws.amazon.com/neuron: 1
+            memory: 16Gi
+            cpu: 4
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 30
+          timeoutSeconds: 10
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        volumeMounts:
+        - name: model-storage
+          mountPath: /models
+          readOnly: true
+        - name: neuron-tmp
+          mountPath: /tmp
+      volumes:
+      - name: model-storage
+        persistentVolumeClaim:
+          claimName: model-storage-pvc
+      - name: neuron-tmp
+        emptyDir:
+          sizeLimit: 5Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-service
+  namespace: inference
+  labels:
+    app: vllm-server
+    app.kubernetes.io/name: vllm
+    app.kubernetes.io/part-of: ai-agents-workshop
+spec:
+  type: ClusterIP
+  selector:
+    app: vllm-server
+  ports:
+  - name: http
+    port: 8000
+    targetPort: 8000
+    protocol: TCP
+  - name: metrics
+    port: 8080
+    targetPort: 8080
+    protocol: TCP

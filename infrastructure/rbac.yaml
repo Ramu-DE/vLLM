@@ -1,0 +1,128 @@
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vllm-sa
+  namespace: inference
+  labels:
+    app.kubernetes.io/part-of: ai-agents-workshop
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/WorkshopVLLMRole
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-sa
+  namespace: agents
+  labels:
+    app.kubernetes.io/part-of: ai-agents-workshop
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/WorkshopAgentRole
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mcp-sa
+  namespace: mcp
+  labels:
+    app.kubernetes.io/part-of: ai-agents-workshop
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/WorkshopMCPRole
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vllm-role
+  labels:
+    app.kubernetes.io/part-of: ai-agents-workshop
+rules:
+- apiGroups: [""]
+  resources: ["pods", "services", "configmaps", "secrets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments", "replicasets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["metrics.k8s.io"]
+  resources: ["pods", "nodes"]
+  verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agent-role
+  labels:
+    app.kubernetes.io/part-of: ai-agents-workshop
+rules:
+- apiGroups: [""]
+  resources: ["pods", "services", "configmaps", "secrets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments", "replicasets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["pods/log"]
+  verbs: ["get", "list"]
+- apiGroups: ["metrics.k8s.io"]
+  resources: ["pods", "nodes"]
+  verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: mcp
+  name: mcp-role
+  labels:
+    app.kubernetes.io/part-of: ai-agents-workshop
+rules:
+- apiGroups: [""]
+  resources: ["configmaps", "secrets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vllm-binding
+  labels:
+    app.kubernetes.io/part-of: ai-agents-workshop
+subjects:
+- kind: ServiceAccount
+  name: vllm-sa
+  namespace: inference
+roleRef:
+  kind: ClusterRole
+  name: vllm-role
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agent-binding
+  labels:
+    app.kubernetes.io/part-of: ai-agents-workshop
+subjects:
+- kind: ServiceAccount
+  name: agent-sa
+  namespace: agents
+roleRef:
+  kind: ClusterRole
+  name: agent-role
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mcp-binding
+  namespace: mcp
+  labels:
+    app.kubernetes.io/part-of: ai-agents-workshop
+subjects:
+- kind: ServiceAccount
+  name: mcp-sa
+  namespace: mcp
+roleRef:
+  kind: Role
+  name: mcp-role
+  apiGroup: rbac.authorization.k8s.io

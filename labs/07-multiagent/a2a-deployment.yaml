@@ -1,0 +1,411 @@
+# =============================================================================
+# A2A Multi-Agent Deployment
+# =============================================================================
+# Deploys all 4 A2A agents into the 'agents' namespace:
+#   orchestrator  — intent classification + task delegation (port 8080)
+#   researcher    — web search + document retrieval (port 8080)
+#   analyst       — calculations + cost modeling + trade-offs (port 8080)
+#   summarizer    — final synthesis + structured report generation (port 8080)
+#
+# Deploy:
+#   kubectl apply -f a2a-deployment.yaml
+#
+# Test orchestrator:
+#   kubectl port-forward svc/orchestrator 8080:8080 -n agents
+#   curl -X POST http://localhost:8080/a2a \
+#     -H 'Content-Type: application/json' \
+#     -d '{"message":{"role":"user","parts":[{"text":"Compare vLLM on Inferentia vs Bedrock cost"}]}}'
+# =============================================================================
+
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agents
+  labels:
+    app.kubernetes.io/part-of: ai-agents-workshop
+
+---
+# ── Shared ConfigMap ──────────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-config
+  namespace: agents
+  labels:
+    app.kubernetes.io/part-of: ai-agents-workshop
+data:
+  BEDROCK_MODEL_ID: "anthropic.claude-3-5-sonnet-20241022-v2:0"
+  AWS_DEFAULT_REGION: "us-east-1"
+  MILVUS_HOST: "milvus.memory.svc.cluster.local"
+  MILVUS_PORT: "19530"
+  LOG_LEVEL: "INFO"
+
+---
+# ── ServiceAccount with IRSA annotation ─────────────────────────────────
+# Replace ${AGENT_ROLE_ARN} with the IAM role ARN that has:
+#   - bedrock:InvokeModel
+#   - bedrock:Retrieve
+#   - bedrock:RetrieveAndGenerate
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-sa
+  namespace: agents
+  labels:
+    app.kubernetes.io/part-of: ai-agents-workshop
+  annotations:
+    eks.amazonaws.com/role-arn: "${AGENT_ROLE_ARN}"
+
+---
+# ═════════════════════════════════════════════════════════════════════════
+# ORCHESTRATOR AGENT
+# Routes tasks to researcher, analyst, summarizer via A2A protocol.
+# ═════════════════════════════════════════════════════════════════════════
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orchestrator
+  namespace: agents
+  labels:
+    app: orchestrator
+    app.kubernetes.io/part-of: ai-agents-workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: orchestrator
+  template:
+    metadata:
+      labels:
+        app: orchestrator
+    spec:
+      serviceAccountName: agent-sa
+      containers:
+      - name: orchestrator
+        image: workshop/orchestrator-agent:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 8080
+          name: http
+        env:
+        - name: BEDROCK_MODEL_ID
+          valueFrom:
+            configMapKeyRef:
+              name: agent-config
+              key: BEDROCK_MODEL_ID
+        - name: AWS_DEFAULT_REGION
+          valueFrom:
+            configMapKeyRef:
+              name: agent-config
+              key: AWS_DEFAULT_REGION
+        # Sub-agent URLs — match Service names below
+        - name: RESEARCHER_URL
+          value: "http://researcher:8080"
+        - name: ANALYST_URL
+          value: "http://analyst:8080"
+        - name: SUMMARIZER_URL
+          value: "http://summarizer:8080"
+        resources:
+          requests:
+            cpu: "250m"
+            memory: "512Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 30
+          periodSeconds: 15
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 3
+          failureThreshold: 3
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orchestrator
+  namespace: agents
+  labels:
+    app: orchestrator
+    app.kubernetes.io/part-of: ai-agents-workshop
+spec:
+  type: ClusterIP
+  selector:
+    app: orchestrator
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+
+---
+# ═════════════════════════════════════════════════════════════════════════
+# RESEARCHER AGENT
+# Web search + Milvus document retrieval.
+# ═════════════════════════════════════════════════════════════════════════
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: researcher
+  namespace: agents
+  labels:
+    app: researcher
+    app.kubernetes.io/part-of: ai-agents-workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: researcher
+  template:
+    metadata:
+      labels:
+        app: researcher
+    spec:
+      serviceAccountName: agent-sa
+      containers:
+      - name: researcher
+        image: workshop/researcher-agent:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 8080
+          name: http
+        env:
+        - name: BEDROCK_MODEL_ID
+          valueFrom:
+            configMapKeyRef:
+              name: agent-config
+              key: BEDROCK_MODEL_ID
+        - name: AWS_DEFAULT_REGION
+          valueFrom:
+            configMapKeyRef:
+              name: agent-config
+              key: AWS_DEFAULT_REGION
+        - name: MILVUS_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: agent-config
+              key: MILVUS_HOST
+        - name: MILVUS_PORT
+          valueFrom:
+            configMapKeyRef:
+              name: agent-config
+              key: MILVUS_PORT
+        resources:
+          requests:
+            cpu: "250m"
+            memory: "512Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 30
+          periodSeconds: 15
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 3
+          failureThreshold: 3
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: researcher
+  namespace: agents
+  labels:
+    app: researcher
+    app.kubernetes.io/part-of: ai-agents-workshop
+spec:
+  type: ClusterIP
+  selector:
+    app: researcher
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+
+---
+# ═════════════════════════════════════════════════════════════════════════
+# ANALYST AGENT
+# Safe math evaluation, cost modeling, trade-off comparison.
+# ═════════════════════════════════════════════════════════════════════════
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: analyst
+  namespace: agents
+  labels:
+    app: analyst
+    app.kubernetes.io/part-of: ai-agents-workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: analyst
+  template:
+    metadata:
+      labels:
+        app: analyst
+    spec:
+      serviceAccountName: agent-sa
+      containers:
+      - name: analyst
+        image: workshop/analyst-agent:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 8080
+          name: http
+        env:
+        - name: BEDROCK_MODEL_ID
+          valueFrom:
+            configMapKeyRef:
+              name: agent-config
+              key: BEDROCK_MODEL_ID
+        - name: AWS_DEFAULT_REGION
+          valueFrom:
+            configMapKeyRef:
+              name: agent-config
+              key: AWS_DEFAULT_REGION
+        resources:
+          requests:
+            cpu: "250m"
+            memory: "512Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 30
+          periodSeconds: 15
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 3
+          failureThreshold: 3
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: analyst
+  namespace: agents
+  labels:
+    app: analyst
+    app.kubernetes.io/part-of: ai-agents-workshop
+spec:
+  type: ClusterIP
+  selector:
+    app: analyst
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+
+---
+# ═════════════════════════════════════════════════════════════════════════
+# SUMMARIZER AGENT
+# Final synthesis + structured markdown report generation.
+# ═════════════════════════════════════════════════════════════════════════
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: summarizer
+  namespace: agents
+  labels:
+    app: summarizer
+    app.kubernetes.io/part-of: ai-agents-workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: summarizer
+  template:
+    metadata:
+      labels:
+        app: summarizer
+    spec:
+      serviceAccountName: agent-sa
+      containers:
+      - name: summarizer
+        image: workshop/summarizer-agent:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 8080
+          name: http
+        env:
+        - name: BEDROCK_MODEL_ID
+          valueFrom:
+            configMapKeyRef:
+              name: agent-config
+              key: BEDROCK_MODEL_ID
+        - name: AWS_DEFAULT_REGION
+          valueFrom:
+            configMapKeyRef:
+              name: agent-config
+              key: AWS_DEFAULT_REGION
+        resources:
+          requests:
+            cpu: "250m"
+            memory: "512Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 30
+          periodSeconds: 15
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 3
+          failureThreshold: 3
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: summarizer
+  namespace: agents
+  labels:
+    app: summarizer
+    app.kubernetes.io/part-of: ai-agents-workshop
+spec:
+  type: ClusterIP
+  selector:
+    app: summarizer
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
